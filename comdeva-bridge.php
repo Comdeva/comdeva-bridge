@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.21.0
+ * Version: 1.22.0
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/troykankillah/comdeva-bridge
@@ -34,6 +34,8 @@
  *   GET/POST /wp-json/comdeva/v1/security/quarantine  {plugin, dry_run} – avstängd tilläggskatalog i karantän (1.16)
  *                                                     {uploads, dry_run} – katalog under uploads, t.ex. kvarlämnade
  *                                                     backuper efter ett avinstallerat tillägg (1.20)
+ *                                                     {file, sha256, dry_run} – en enskild fil, t.ex. en bakdörr
+ *                                                     i webbroten; aldrig kärnfiler, wp-config eller aktiva tillägg (1.22)
  *   POST /wp-json/comdeva/v1/security/quarantine/restore  {batch} – flytta tillbaka
  *   POST /wp-json/comdeva/v1/theme-file  {path, sha256, find, replace, dry_run} – byt exakt en textbit i en temafil (1.17)
  *   POST /wp-json/comdeva/v1/cache  {dry_run} – Elementors kit-CSS skrivs om, sedan töms sidcachen (WP Rocket m.fl.) (1.19)
@@ -44,7 +46,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.21.0';
+const COMDEVA_BRIDGE_VERSION = '1.22.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // troykankillah/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -1821,6 +1823,126 @@ function comdeva_quarantine_uploads( $rel, $dry_run ) {
 	return comdeva_quarantine_dir( $src, 'uploads-' . str_replace( '/', '_', $rel ), 'uploads/' . $rel, $dry_run );
 }
 
+// En enskild fil (1.22), t.ex. en bakdörr i webbroten (zip.php) eller en okänd fil i kärnan. Sökvägen är relativ
+// till WordPress-roten och sha256 måste stämma med filen (från security/file eller en torrkörning), så att exakt
+// den fil som granskats flyttas. Vägrar wp-config.php, rotens .htaccess och index.php, WordPress egna kärnfiler,
+// filer i aktiva tillägg och teman samt Bridge själv. Efter flytten hämtas startsidan; svarar den inte (eller med
+// 5xx) läggs filen tillbaka direkt.
+function comdeva_quarantine_file_check( $rel ) {
+	$rel  = ltrim( wp_normalize_path( (string) $rel ), '/' );
+	$root = trailingslashit( wp_normalize_path( ABSPATH ) );
+	$path = $root . $rel;
+	if ( '' === $rel || preg_match( '#(^|/)\.\.(/|$)#', $rel ) || ! is_file( $path ) || is_link( $path ) ) {
+		return new WP_Error( 'comdeva_quarantine_missing', "Filen finns inte: $rel", array( 'status' => 404 ) );
+	}
+	$real = wp_normalize_path( (string) realpath( $path ) );
+	if ( 0 !== strpos( $real, $root ) ) {
+		return new WP_Error( 'comdeva_quarantine_outside', "Filen ligger utanför WordPress: $rel", array( 'status' => 400 ) );
+	}
+	$refuse = function ( $why ) use ( $rel ) {
+		return new WP_Error( 'comdeva_quarantine_protected', "$rel flyttas inte: $why", array( 'status' => 400 ) );
+	};
+	if ( in_array( $rel, array( 'wp-config.php', '.htaccess', 'index.php' ), true ) ) {
+		return $refuse( 'sajten behöver den' );
+	}
+	$content = substr( wp_normalize_path( WP_CONTENT_DIR ), strlen( $root ) );
+	foreach ( array( 'comdeva-quarantine', 'comdeva-backups', 'plugins/comdeva-bridge' ) as $own ) {
+		if ( 0 === strpos( $rel, $content . '/' . $own . '/' ) ) {
+			return $refuse( 'Comdevas egna filer' );
+		}
+	}
+	// WordPress egna kärnfiler byts ut med en uppdatering, de flyttas inte. Går kontrollsummorna inte att hämta
+	// skyddas hela wp-admin, wp-includes och rotens wp-*.php.
+	if ( ! function_exists( 'get_core_checksums' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/update.php';
+	}
+	$sums = get_core_checksums( get_bloginfo( 'version' ), get_locale() );
+	if ( ! $sums ) {
+		$sums = get_core_checksums( get_bloginfo( 'version' ), 'en_US' );
+	}
+	if ( $sums && isset( $sums[ $rel ] ) ) {
+		return $refuse( 'kärnfil i WordPress – byt ut den med en uppdatering' );
+	}
+	if ( ! $sums && preg_match( '#^(wp-admin/|wp-includes/|wp-[^/]*\.php$)#', $rel ) ) {
+		return $refuse( 'WordPress kontrollsummor gick inte att hämta, kärnan skyddas' );
+	}
+	$plugins = wp_normalize_path( WP_PLUGIN_DIR );
+	$active  = (array) get_option( 'active_plugins', array() );
+	if ( is_multisite() ) {
+		$active = array_merge( $active, array_keys( (array) get_site_option( 'active_sitewide_plugins', array() ) ) );
+	}
+	foreach ( $active as $plugin ) {
+		$plugin = (string) $plugin;
+		$dir    = dirname( $plugin );
+		$own    = '.' === $dir ? $plugins . '/' . $plugin : $plugins . '/' . $dir . '/';
+		if ( $real === $own || ( '/' === substr( $own, -1 ) && 0 === strpos( $real, $own ) ) ) {
+			return $refuse( "del av det aktiva tillägget $plugin – stäng av det och sätt hela katalogen i karantän" );
+		}
+	}
+	foreach ( array_unique( array( get_stylesheet_directory(), get_template_directory() ) ) as $theme ) {
+		if ( 0 === strpos( $real, trailingslashit( wp_normalize_path( $theme ) ) ) ) {
+			return $refuse( 'del av det aktiva temat' );
+		}
+	}
+	return $real;
+}
+
+function comdeva_quarantine_file( $rel, $sha256, $dry_run ) {
+	$real = comdeva_quarantine_file_check( $rel );
+	if ( is_wp_error( $real ) ) {
+		return $real;
+	}
+	$rel   = comdeva_security_rel( $real );
+	$hash  = hash_file( 'sha256', $real );
+	$batch = 'file-' . preg_replace( '/[^A-Za-z0-9._-]/', '_', str_replace( '/', '_', $rel ) ) . '-' . gmdate( 'Ymd\THis' );
+	$dst   = comdeva_quarantine_root() . '/' . $batch;
+	$manifest = array(
+		'batch'   => $batch,
+		'plugin'  => $rel,
+		'kind'    => 'file',
+		'created' => gmdate( 'c' ),
+		'by'      => wp_get_current_user()->user_login,
+		'files'   => array(
+			array(
+				'from'   => $rel,
+				'to'     => comdeva_security_rel( $dst . '/' . basename( $rel ) . '.quarantine' ),
+				'size'   => (int) filesize( $real ),
+				'sha256' => $hash,
+			),
+		),
+	);
+	if ( $dry_run ) {
+		$manifest['dry_run'] = true;
+		return $manifest;
+	}
+	if ( (string) $sha256 !== $hash ) {
+		return new WP_Error( 'comdeva_quarantine_changed', 'Filen har ändrats sedan den lästes (sha256 stämmer inte)',
+			array( 'status' => 409, 'sha256' => $hash ) );
+	}
+	comdeva_quarantine_guard( comdeva_quarantine_root() );
+	wp_mkdir_p( $dst );
+	$to = ABSPATH . $manifest['files'][0]['to'];
+	if ( ! @rename( $real, $to ) ) {
+		return new WP_Error( 'comdeva_quarantine_move', "Kunde inte flytta $rel", array( 'status' => 500 ) );
+	}
+	if ( function_exists( 'opcache_invalidate' ) ) {
+		@opcache_invalidate( $real, true );
+	}
+	$res  = wp_remote_get( add_query_arg( 'comdeva-check', time(), home_url( '/' ) ),
+		array( 'timeout' => 30, 'sslverify' => false, 'user-agent' => 'Comdeva-System/1.0 (+https://comdeva.se)' ) );
+	$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
+	if ( ! $code || $code >= 500 ) {
+		@rename( $to, $real );
+		@rmdir( $dst );
+		return new WP_Error( 'comdeva_quarantine_reverted', "Startsidan svarade $code efter flytten – filen är tillbakalagd",
+			array( 'status' => 500 ) );
+	}
+	$manifest['home_status']    = $code;
+	$manifest['source_removed'] = ! file_exists( $real );
+	file_put_contents( $dst . '/manifest.json.quarantine', wp_json_encode( $manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE ) );
+	return $manifest;
+}
+
 function comdeva_quarantine_dir( $src, $label, $what, $dry_run ) {
 	$entry = $what;
 	$batch = $label . '-' . gmdate( 'Ymd\THis' );
@@ -1960,6 +2082,9 @@ add_action( 'rest_api_init', function () {
 			'methods'             => 'POST',
 			'permission_callback' => $can,
 			'callback'            => function ( WP_REST_Request $req ) {
+				if ( ! empty( $req['file'] ) ) {
+					return comdeva_quarantine_file( $req['file'], $req['sha256'], ! empty( $req['dry_run'] ) );
+				}
 				if ( ! empty( $req['uploads'] ) ) {
 					return comdeva_quarantine_uploads( $req['uploads'], ! empty( $req['dry_run'] ) );
 				}
