@@ -2,10 +2,10 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.22.0
+ * Version: 1.24.0
  * Author: Comdeva
  * Requires PHP: 7.4
- * Update URI: https://github.com/troykankillah/comdeva-bridge
+ * Update URI: https://github.com/Comdeva/comdeva-bridge
  *
  * Endpoints (kräver inloggning, t.ex. Application Password):
  *   GET  /wp-json/comdeva/v1/status
@@ -30,6 +30,8 @@
  *   POST /wp-json/comdeva/v1/smartslider/slides/<id>  {published, first}
  *   POST /wp-json/comdeva/v1/smartslider/slides       {source, title, slide, params, thumbnail, published} – kopia efter källan
  *   GET  /wp-json/comdeva/v1/security/scan[?days=60&scan=0]  säkerhetsgenomsökning, bara läsning (manage_options)
+ *   GET  /wp-json/comdeva/v1/security/2fa       2FA per användare (Wordfence, Really Simple Security, Two Factor/Solid, WP 2FA),
+ *                                              aldrig hemligheter (1.24, manage_options)
  *   GET  /wp-json/comdeva/v1/security/file?path=<sökväg>      en fil (base64); aldrig wp-config, arkiv, dumpar
  *   GET/POST /wp-json/comdeva/v1/security/quarantine  {plugin, dry_run} – avstängd tilläggskatalog i karantän (1.16)
  *                                                     {uploads, dry_run} – katalog under uploads, t.ex. kvarlämnade
@@ -46,15 +48,15 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.22.0';
+const COMDEVA_BRIDGE_VERSION = '1.24.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
-// troykankillah/comdeva-bridge (byggs av bridge_release.py) och visar
+// Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
 // "Det finns en ny version" under Tillägg. Gäller inte som mu-plugin.
 // Varje zip är signerad (Ed25519) med Comdevas privata nyckel, som bara finns lokalt (.env), aldrig
 // på GitHub. WordPress installerar bara en uppdatering vars signatur stämmer mot nyckeln nedan –
 // ett kapat GitHub-konto räcker alltså inte för att skicka ut kod. Nyckeln sätts av bridge_release.py keygen.
-const COMDEVA_BRIDGE_REPO_RAW   = 'https://raw.githubusercontent.com/troykankillah/comdeva-bridge/';
+const COMDEVA_BRIDGE_REPO_RAW   = 'https://raw.githubusercontent.com/Comdeva/comdeva-bridge/';
 const COMDEVA_BRIDGE_UPDATE_URL = COMDEVA_BRIDGE_REPO_RAW . 'main/update.json';
 const COMDEVA_BRIDGE_PUBLIC_KEY = '0pOjM2x8hy7slSkzOlmO1XG0p32jj6yV7z2r8L02Snc=';
 
@@ -1723,6 +1725,119 @@ function comdeva_security_scan( $days, $scan ) {
 	return $report;
 }
 
+// 2FA per användare (1.24): vilka metoder som är påslagna i de vanliga 2FA-tilläggen, roller och om användaren har
+// applikationslösenord (de går förbi 2FA). Läser bara status – hemligheter, återställningskoder och tokens lämnar aldrig sajten.
+function comdeva_security_2fa() {
+	global $wpdb;
+	require_once ABSPATH . 'wp-admin/includes/plugin.php';
+	$plugins = array();
+	foreach ( get_plugins() as $file => $h ) {
+		if ( preg_match( '/two.?factor|2fa|wordfence|really-simple|rsssl|miniorange|google.?authenticator|solid|better-wp-security|ithemes-security|wp-cerber|shield|loginizer|duo|defender|aiowps|all-in-one-wp-security/i', $file . ' ' . $h['Name'] ) ) {
+			$plugins[] = array(
+				'plugin'  => $file,
+				'name'    => $h['Name'],
+				'version' => $h['Version'],
+				'active'  => is_plugin_active( $file ),
+			);
+		}
+	}
+
+	// Wordfence Login Security: en rad per användare med 2FA i wfls_2fa_secrets (gemensam för hela nätverket).
+	$wf       = array();
+	$wf_table = $wpdb->base_prefix . 'wfls_2fa_secrets';
+	$has_wf   = ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wf_table ) ) === $wf_table );
+	if ( $has_wf ) {
+		foreach ( (array) $wpdb->get_results( "SELECT * FROM `$wf_table`", ARRAY_A ) as $r ) {
+			$wf[ (int) $r['user_id'] ] = array(
+				'mode'  => isset( $r['mode'] ) && $r['mode'] ? $r['mode'] : 'authenticator',
+				'since' => ! empty( $r['ctime'] ) && is_numeric( $r['ctime'] ) ? gmdate( 'c', (int) $r['ctime'] ) : null,
+			);
+		}
+	}
+	$wf_settings = array();
+	$wf_stable   = $wpdb->base_prefix . 'wfls_settings';
+	if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wf_stable ) ) === $wf_stable ) {
+		foreach ( (array) $wpdb->get_results( "SELECT name, value FROM `$wf_stable`", ARRAY_A ) as $r ) {
+			if ( preg_match( '/role|2fa|require|grace/i', $r['name'] ) && ! preg_match( '/secret|key|token|salt/i', $r['name'] ) ) {
+				$wf_settings[ $r['name'] ] = substr( (string) $r['value'], 0, 300 );
+			}
+		}
+	}
+
+	// Really Simple Security: inställningar för 2FA (vilka roller som får eller måste ha det).
+	$rs_opts = is_multisite() ? get_site_option( 'rsssl_options', array() ) : get_option( 'rsssl_options', array() );
+	$rsssl   = array();
+	foreach ( (array) $rs_opts as $k => $v ) {
+		if ( preg_match( '/two_fa|login_protection|passkey/i', $k ) ) {
+			$rsssl[ $k ] = $v;
+		}
+	}
+
+	$key   = $wpdb->get_blog_prefix() . 'capabilities';
+	$rows  = $wpdb->get_results( $wpdb->prepare(
+		"SELECT u.ID, u.user_login, u.user_registered, m.meta_value FROM {$wpdb->users} u
+		 JOIN {$wpdb->usermeta} m ON m.user_id = u.ID AND m.meta_key = %s ORDER BY u.ID",
+		$key
+	), ARRAY_A );
+	$users = array();
+	foreach ( (array) $rows as $r ) {
+		$id      = (int) $r['ID'];
+		$caps    = maybe_unserialize( $r['meta_value'] );
+		$methods = array();
+		if ( isset( $wf[ $id ] ) ) {
+			$methods[] = 'wordfence:' . $wf[ $id ]['mode'];
+		}
+		$rs = array();
+		foreach ( array( 'email', 'totp', 'passkey' ) as $m ) {
+			$v = get_user_meta( $id, 'rsssl_two_fa_status_' . $m, true );
+			if ( '' !== $v && null !== $v ) {
+				$rs[ $m ] = is_scalar( $v ) ? (string) $v : 'set';
+				if ( 'active' === $v ) {
+					$methods[] = 'rsssl:' . $m;
+				}
+			}
+		}
+		$tf = get_user_meta( $id, '_two_factor_enabled_providers', true );
+		if ( is_array( $tf ) ) {
+			foreach ( $tf as $p ) {
+				$methods[] = 'two-factor:' . preg_replace( '/^Two_Factor_/', '', (string) $p );
+			}
+		}
+		$w2 = get_user_meta( $id, 'wp_2fa_enabled_methods', true );
+		if ( $w2 ) {
+			$methods[] = 'wp-2fa:' . ( is_string( $w2 ) ? $w2 : 'on' );
+		}
+		$last = 0; // senaste inloggning bland sessioner som fortfarande gäller – bara tiden
+		$sess = get_user_meta( $id, 'session_tokens', true );
+		if ( is_array( $sess ) ) {
+			foreach ( $sess as $one ) {
+				if ( is_array( $one ) && ! empty( $one['login'] ) ) {
+					$last = max( $last, (int) $one['login'] );
+				}
+			}
+		}
+		$app = get_user_meta( $id, '_application_passwords', true );
+		$users[] = array(
+			'id'                => $id,
+			'login'             => $r['user_login'],
+			'roles'             => is_array( $caps ) ? array_keys( array_filter( $caps ) ) : array(),
+			'registered'        => $r['user_registered'],
+			'methods'           => $methods,
+			'rsssl_status'      => $rs,
+			'wordfence_since'   => isset( $wf[ $id ] ) ? $wf[ $id ]['since'] : null,
+			'session_login'     => $last ? gmdate( 'c', $last ) : null,
+			'app_passwords'     => is_array( $app ) ? count( $app ) : 0,
+		);
+	}
+	return array(
+		'plugins'            => $plugins,
+		'wordfence_table'    => $has_wf,
+		'wordfence_settings' => $wf_settings,
+		'rsssl_settings'     => $rsssl,
+		'users'              => $users,
+	);
+}
+
 add_action( 'rest_api_init', function () {
 	$is_admin = function () {
 		return current_user_can( 'manage_options' );
@@ -1734,6 +1849,14 @@ add_action( 'rest_api_init', function () {
 		'callback'            => function ( WP_REST_Request $req ) {
 			$days = max( 1, min( 365, (int) ( $req['days'] ? $req['days'] : 60 ) ) );
 			return comdeva_security_scan( $days, '0' !== (string) $req['scan'] );
+		},
+	) );
+
+	register_rest_route( 'comdeva/v1', '/security/2fa', array(
+		'methods'             => 'GET',
+		'permission_callback' => $is_admin,
+		'callback'            => function () {
+			return comdeva_security_2fa();
 		},
 	) );
 
