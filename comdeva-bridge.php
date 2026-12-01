@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.24.0
+ * Version: 1.25.0
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/Comdeva/comdeva-bridge
@@ -10,7 +10,8 @@
  * Endpoints (kräver inloggning, t.ex. Application Password):
  *   GET  /wp-json/comdeva/v1/status
  *   GET  /wp-json/comdeva/v1/seo/<id>
- *   POST /wp-json/comdeva/v1/seo/<id>        {title, description, focus_keyword, canonical, noindex} – Yoast eller Rank Math (1.18)
+ *   POST /wp-json/comdeva/v1/seo/<id>        {title, description, focus_keyword, canonical, noindex, og_image} – Yoast eller Rank Math (1.18);
+ *                                          og_image = delningsbildens media-id, 0 tar bort den (1.25)
  *   GET/POST /wp-json/comdeva/v1/site-verification  {google} – Search Console-koden i Yoast/Rank Math (1.18, manage_options)
  *   GET  /wp-json/comdeva/v1/elementor/<id>
  *   POST /wp-json/comdeva/v1/elementor/<id>  {elements: [...]}
@@ -48,7 +49,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.24.0';
+const COMDEVA_BRIDGE_VERSION = '1.25.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -213,6 +214,32 @@ function comdeva_seo_fields() {
 	return 'rankmath' === comdeva_seo_plugin() ? COMDEVA_RANKMATH_FIELDS : COMDEVA_SEO_FIELDS;
 }
 
+/**
+ * Delningsbilden (og:image, 1.25): SEO-tilläggets egen bild för Facebook m.fl., som går före den utvalda bilden.
+ * Yoast och Rank Math sparar både adressen och bildens id. 0 tar bort den (då används den utvalda bilden).
+ */
+function comdeva_og_image_keys() {
+	return 'rankmath' === comdeva_seo_plugin()
+		? array( 'rank_math_facebook_image_id', 'rank_math_facebook_image' )
+		: array( '_yoast_wpseo_opengraph-image-id', '_yoast_wpseo_opengraph-image' );
+}
+
+function comdeva_og_image_set( $id, $attachment_id ) {
+	list( $id_key, $url_key ) = comdeva_og_image_keys();
+	$attachment_id            = (int) $attachment_id;
+	if ( $attachment_id <= 0 ) {
+		delete_post_meta( $id, $id_key );
+		delete_post_meta( $id, $url_key );
+		return true;
+	}
+	if ( 'attachment' !== get_post_type( $attachment_id ) || ! wp_attachment_is_image( $attachment_id ) ) {
+		return new WP_Error( 'comdeva_bad_og_image', 'og_image ska vara id:t på en bild i mediebiblioteket', array( 'status' => 400 ) );
+	}
+	update_post_meta( $id, $id_key, (string) $attachment_id );
+	update_post_meta( $id, $url_key, wp_slash( wp_get_attachment_url( $attachment_id ) ) );
+	return true;
+}
+
 /** Rank Maths robotslista med noindex satt eller borttaget; tom lista = tilläggets standard. */
 function comdeva_rankmath_robots( $robots, $noindex ) {
 	$robots = array_values( array_diff( is_array( $robots ) ? $robots : array(), array( 'index', 'noindex' ) ) );
@@ -267,6 +294,12 @@ add_action( 'rest_api_init', function () {
 				$id     = (int) $req['id'];
 				$params = $req->get_json_params();
 				$rank   = 'rankmath' === comdeva_seo_plugin();
+				if ( is_array( $params ) && array_key_exists( 'og_image', $params ) ) {
+					$ok = comdeva_og_image_set( $id, $params['og_image'] );
+					if ( is_wp_error( $ok ) ) {
+						return $ok;
+					}
+				}
 				foreach ( comdeva_seo_fields() as $field => $meta_key ) {
 					if ( ! is_array( $params ) || ! array_key_exists( $field, $params ) ) {
 						continue;
@@ -579,6 +612,9 @@ function comdeva_seo_get( $id ) {
 			$out[ $field ] = (string) $value;
 		}
 	}
+	list( $id_key, $url_key ) = comdeva_og_image_keys();
+	$out['og_image']          = (int) get_post_meta( $id, $id_key, true );
+	$out['og_image_url']      = (string) get_post_meta( $id, $url_key, true );
 	return $out;
 }
 
