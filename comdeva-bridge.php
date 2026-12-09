@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.25.0
+ * Version: 1.26.0
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/Comdeva/comdeva-bridge
@@ -49,7 +49,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.25.0';
+const COMDEVA_BRIDGE_VERSION = '1.26.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -369,7 +369,7 @@ add_action( 'rest_api_init', function () {
 						return new WP_Error( 'comdeva_no_document', 'Elementor hittar inte sidan', array( 'status' => 404 ) );
 					}
 					$document->save( array( 'elements' => $elements ) );
-					\Elementor\Plugin::$instance->files_manager->clear_cache();
+					comdeva_elementor_refresh_css( $id );
 				} else {
 					update_post_meta( $id, '_elementor_data', wp_slash( wp_json_encode( $elements ) ) );
 					delete_post_meta( $id, '_elementor_css' );
@@ -410,6 +410,25 @@ function comdeva_divi_version() {
 		return $theme->get( 'Version' );
 	}
 	return defined( 'ET_BUILDER_PLUGIN_VERSION' ) ? ET_BUILDER_PLUGIN_VERSION : null;
+}
+
+/**
+ * Bygg om bara sidans egen Elementor-CSS (uploads/elementor/css/post-<id>.css). Tidigare tömdes all
+ * Elementor-CSS på sajten (files_manager->clear_cache) vid varje sparning, och sidor i en sidcache
+ * (NitroPack, WP Rocket) pekade då på filer som inte fanns – Skogshem /erbjudanden/ visades utan
+ * design 2026-12-09. Går ombyggnaden inte: töm sidans CSS-meta, så bygger Elementor filen vid nästa visning.
+ */
+function comdeva_elementor_refresh_css( $id ) {
+	if ( class_exists( '\Elementor\Core\Files\CSS\Post' ) ) {
+		try {
+			\Elementor\Core\Files\CSS\Post::create( $id )->update();
+			return true;
+		} catch ( \Throwable $e ) {
+			// Faller tillbaka nedan.
+		}
+	}
+	delete_post_meta( $id, '_elementor_css' );
+	return false;
 }
 
 /** Divi bygger statisk CSS och "dynamic assets" per sida – töm dem så att ändringen syns direkt. */
@@ -584,8 +603,8 @@ add_action( 'rest_api_init', function () {
 					wp_set_object_terms( $new_id, $terms, $tax );
 				}
 			}
-			if ( class_exists( '\Elementor\Plugin' ) ) {
-				\Elementor\Plugin::$instance->files_manager->clear_cache();
+			if ( 'builder' === get_post_meta( $new_id, '_elementor_edit_mode', true ) ) {
+				comdeva_elementor_refresh_css( $new_id );
 			}
 			return array(
 				'id'      => $new_id,
