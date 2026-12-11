@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.28.0
+ * Version: 1.28.1
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/Comdeva/comdeva-bridge
@@ -51,7 +51,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.28.0';
+const COMDEVA_BRIDGE_VERSION = '1.28.1';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -968,7 +968,8 @@ add_action( 'wp_footer', function () {
 (function () {
 	var terms = <?php echo $json; // phpcs:ignore -- wp_json_encode med HEX-flaggor ?>;
 	var esc = function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'); };
-	var re = new RegExp('\\s?(?:' + terms.map(esc).join('|') + ')(?![\\wåäöÅÄÖéÉ])\\s?', 'gi');
+	// Inte inne i ord, e-postadresser eller webbadresser (info@skogshem-wijk.com, skogshem-wijk.com) – 1.28.1
+	var re = new RegExp('\\s?(?<![\\w@.\\-åäöÅÄÖéÉ])(?:' + terms.map(esc).join('|') + ')(?![\\wåäöÅÄÖéÉ@\\-]|\\.\\w)\\s?', 'gi');
 	function run() {
 		var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: function (n) {
 			var p = n.parentNode;
