@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.27.0
+ * Version: 1.28.0
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/Comdeva/comdeva-bridge
@@ -21,6 +21,7 @@
  *   POST /wp-json/comdeva/v1/divi-options     {phone_number, header_email}
  *   GET/POST /wp-json/comdeva/v1/snippets     egna HTML/CSS-snuttar på hela sajten
  *   GET/POST /wp-json/comdeva/v1/gtranslate   GTranslates språkväljare: utseende, plats, färg, språk (1.27, manage_options)
+ *   GET/POST /wp-json/comdeva/v1/notranslate  {terms: [...]} namn som Google/GTranslate inte ska översätta (1.28, manage_options)
  *   GET  /wp-json/comdeva/v1/muffin/<id>     Muffin Builder/BeBuilder (Betheme)
  *   POST /wp-json/comdeva/v1/muffin/<id>     {items, object, local_style, seo, css} – alla delar på en gång
  *   GET/POST /wp-json/comdeva/v1/page-options/<id>  Betheme sidinställningar (mfn-post-*, t.ex. egen meny)
@@ -50,7 +51,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.27.0';
+const COMDEVA_BRIDGE_VERSION = '1.28.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -903,6 +904,101 @@ add_action( 'rest_api_init', function () {
 		),
 	) );
 } );
+
+/*
+ * Namn som inte ska översättas (1.28): t.ex. "Skogshem & Wijk", som Google Translate (GTranslate) gör om till
+ * "Forest Home". Orden sparas i optionen comdeva_notranslate; Bridge skriver själv ut ett litet skript i sidfoten
+ * som märker varje förekomst med class="notranslate" translate="no". Mellanslagen runt ordet ligger i märkningen,
+ * annars tar Google bort dem. Bara text skickas via REST – inget skript (webbhotellens brandväggar stoppar <script>).
+ *   GET  /comdeva/v1/notranslate
+ *   POST /comdeva/v1/notranslate  {terms: ["Skogshem & Wijk", "Skogshem och Wijk", "Skogshem"]}  (tom lista = av)
+ */
+function comdeva_notranslate_terms() {
+	$terms = get_option( 'comdeva_notranslate', array() );
+	return is_array( $terms ) ? array_values( array_filter( $terms, 'is_string' ) ) : array();
+}
+
+add_action( 'rest_api_init', function () {
+	$can = function () {
+		return current_user_can( 'manage_options' );
+	};
+	register_rest_route( 'comdeva/v1', '/notranslate', array(
+		array(
+			'methods'             => 'GET',
+			'permission_callback' => $can,
+			'callback'            => function () {
+				return array( 'terms' => comdeva_notranslate_terms() );
+			},
+		),
+		array(
+			'methods'             => 'POST',
+			'permission_callback' => $can,
+			'callback'            => function ( WP_REST_Request $req ) {
+				$terms = $req->get_param( 'terms' );
+				if ( ! is_array( $terms ) || count( $terms ) > 20 ) {
+					return new WP_Error( 'comdeva_bad_terms', 'terms: lista med högst 20 ord', array( 'status' => 400 ) );
+				}
+				$clean = array();
+				foreach ( $terms as $t ) {
+					$t = is_string( $t ) ? trim( wp_strip_all_tags( $t ) ) : '';
+					$len = function_exists( 'mb_strlen' ) ? mb_strlen( $t ) : strlen( $t );
+					if ( $len < 2 || $len > 60 ) {
+						return new WP_Error( 'comdeva_bad_terms', 'varje ord: 2–60 tecken text', array( 'status' => 400 ) );
+					}
+					$clean[] = $t;
+				}
+				update_option( 'comdeva_notranslate', array_values( array_unique( $clean ) ) );
+				return array( 'terms' => comdeva_notranslate_terms() );
+			},
+		),
+	) );
+} );
+
+add_action( 'wp_footer', function () {
+	$terms = comdeva_notranslate_terms();
+	if ( ! $terms ) {
+		return;
+	}
+	usort( $terms, function ( $a, $b ) {
+		return strlen( $b ) - strlen( $a );
+	} );
+	$json = wp_json_encode( $terms, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE );
+	?>
+<script id="comdeva-notranslate">
+(function () {
+	var terms = <?php echo $json; // phpcs:ignore -- wp_json_encode med HEX-flaggor ?>;
+	var esc = function (t) { return t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+'); };
+	var re = new RegExp('\\s?(?:' + terms.map(esc).join('|') + ')(?![\\wåäöÅÄÖéÉ])\\s?', 'gi');
+	function run() {
+		var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: function (n) {
+			var p = n.parentNode;
+			if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA|TITLE)$/.test(p.nodeName) || p.closest('.notranslate')) return NodeFilter.FILTER_REJECT;
+			re.lastIndex = 0;
+			return re.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+		} });
+		var nodes = [];
+		while (walker.nextNode()) nodes.push(walker.currentNode);
+		nodes.forEach(function (n) {
+			var text = n.nodeValue, frag = document.createDocumentFragment(), last = 0, m;
+			re.lastIndex = 0;
+			while ((m = re.exec(text))) {
+				if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+				var s = document.createElement('span');
+				s.className = 'notranslate';
+				s.setAttribute('translate', 'no');
+				s.textContent = m[0];
+				frag.appendChild(s);
+				last = m.index + m[0].length;
+			}
+			if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+			n.parentNode.replaceChild(frag, n);
+		});
+	}
+	if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run); else run();
+})();
+</script>
+	<?php
+}, 99 );
 
 /*
  * Comdeva-snuttar (1.5): HTML/CSS som Comdeva lägger på hela sajten, oberoende av sidbyggare –
