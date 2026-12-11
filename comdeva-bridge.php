@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Comdeva Bridge
  * Description: Låter Comdevas verktyg läsa och ändra SEO-fält (Yoast eller Rank Math) och Elementor-/Divi-innehåll via REST, med samma behörighet som i WordPress (edit_post). Installeras som vanligt tillägg (zip) och uppdateras sedan under Tillägg som andra tillägg.
- * Version: 1.26.0
+ * Version: 1.27.0
  * Author: Comdeva
  * Requires PHP: 7.4
  * Update URI: https://github.com/Comdeva/comdeva-bridge
@@ -20,6 +20,7 @@
  *   GET  /wp-json/comdeva/v1/divi-theme       Theme Builder, layouter, temainställningar
  *   POST /wp-json/comdeva/v1/divi-options     {phone_number, header_email}
  *   GET/POST /wp-json/comdeva/v1/snippets     egna HTML/CSS-snuttar på hela sajten
+ *   GET/POST /wp-json/comdeva/v1/gtranslate   GTranslates språkväljare: utseende, plats, färg, språk (1.27, manage_options)
  *   GET  /wp-json/comdeva/v1/muffin/<id>     Muffin Builder/BeBuilder (Betheme)
  *   POST /wp-json/comdeva/v1/muffin/<id>     {items, object, local_style, seo, css} – alla delar på en gång
  *   GET/POST /wp-json/comdeva/v1/page-options/<id>  Betheme sidinställningar (mfn-post-*, t.ex. egen meny)
@@ -49,7 +50,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-const COMDEVA_BRIDGE_VERSION = '1.26.0';
+const COMDEVA_BRIDGE_VERSION = '1.27.0';
 
 // Uppdateringar som ett vanligt tillägg: WordPress läser update.json i det publika repot
 // Comdeva/comdeva-bridge (byggs av bridge_release.py) och visar
@@ -805,6 +806,101 @@ add_action( 'rest_api_init', function () {
 			}
 			return $out;
 		},
+	) );
+} );
+
+/*
+ * GTranslate (1.27): läs och ändra språkväljarens inställningar i optionen GTranslate.
+ * Bara nycklarna nedan får ändras, och varje värde kontrolleras mot GTranslates egna listor.
+ * Övriga nycklar (betalversion, egna domäner, URL-översättning m.m.) lämnas orörda.
+ *   GET  /comdeva/v1/gtranslate
+ *   POST /comdeva/v1/gtranslate  {nyckel: värde, …}
+ */
+const COMDEVA_GTRANSLATE_LOOKS = array( 'float', 'dropdown_with_flags', 'dropdown', 'flags_dropdown', 'popup', 'popup_search',
+	'flags', 'globe', 'flags_code', 'flags_name', 'lang_names', 'lang_codes' );
+const COMDEVA_GTRANSLATE_POSITIONS = array( 'no', 'bottom_left', 'bottom_right', 'top_left', 'top_right' );
+const COMDEVA_GTRANSLATE_KEYS = array( 'widget_look', 'floating_language_selector', 'default_language', 'incl_langs',
+	'fincl_langs', 'globe_color', 'globe_size', 'flag_size', 'native_language_names', 'detect_browser_language', 'show_in_menu' );
+
+function comdeva_gtranslate_state() {
+	$data = get_option( 'GTranslate' );
+	$data = is_array( $data ) ? $data : array();
+	$out  = array( 'installed' => class_exists( 'GTranslate' ), 'saved' => (bool) $data );
+	foreach ( array_merge( COMDEVA_GTRANSLATE_KEYS, array( 'wrapper_selector', 'pro_version', 'enterprise_version', 'url_structure', 'enable_cdn' ) ) as $key ) {
+		$out[ $key ] = array_key_exists( $key, $data ) ? $data[ $key ] : null;
+	}
+	return $out;
+}
+
+function comdeva_gtranslate_value( $key, $value ) {
+	$langs = ( class_exists( 'GTranslate' ) && isset( GTranslate::$lang_array ) ) ? array_keys( GTranslate::$lang_array ) : array();
+	switch ( $key ) {
+		case 'widget_look':
+			return in_array( $value, COMDEVA_GTRANSLATE_LOOKS, true ) ? $value : new WP_Error( 'comdeva_bad_gt', 'okänt widget_look' );
+		case 'floating_language_selector':
+			return in_array( $value, COMDEVA_GTRANSLATE_POSITIONS, true ) ? $value : new WP_Error( 'comdeva_bad_gt', 'okänd plats' );
+		case 'default_language':
+			return ( is_string( $value ) && in_array( $value, $langs, true ) ) ? $value : new WP_Error( 'comdeva_bad_gt', 'okänt språk' );
+		case 'incl_langs':
+		case 'fincl_langs':
+			if ( ! is_array( $value ) || ! $value || array_diff( $value, $langs ) ) {
+				return new WP_Error( 'comdeva_bad_gt', "{$key}: okänt språk eller tom lista" );
+			}
+			return array_values( array_unique( array_map( 'strval', $value ) ) );
+		case 'globe_color':
+			$c = sanitize_hex_color( $value );
+			return $c ? $c : new WP_Error( 'comdeva_bad_gt', 'globe_color måste vara #rrggbb' );
+		case 'globe_size':
+		case 'flag_size':
+			return ( is_int( $value ) && $value >= 16 && $value <= 120 ) ? $value : new WP_Error( 'comdeva_bad_gt', "{$key}: 16–120" );
+		case 'native_language_names':
+		case 'detect_browser_language':
+			return $value ? 1 : '';
+		case 'show_in_menu':
+			return is_string( $value ) ? sanitize_key( $value ) : new WP_Error( 'comdeva_bad_gt', 'show_in_menu: menyplats eller tom' );
+	}
+	return new WP_Error( 'comdeva_bad_gt', "Får inte ändra {$key}" );
+}
+
+add_action( 'rest_api_init', function () {
+	register_rest_route( 'comdeva/v1', '/gtranslate', array(
+		array(
+			'methods'             => 'GET',
+			'permission_callback' => function () {
+				return current_user_can( 'manage_options' );
+			},
+			'callback'            => 'comdeva_gtranslate_state',
+		),
+		array(
+			'methods'             => 'POST',
+			'permission_callback' => function () {
+				return current_user_can( 'manage_options' );
+			},
+			'callback'            => function ( WP_REST_Request $req ) {
+				if ( ! class_exists( 'GTranslate' ) ) {
+					return new WP_Error( 'comdeva_no_gt', 'GTranslate är inte aktivt', array( 'status' => 400 ) );
+				}
+				$params = $req->get_json_params();
+				if ( ! is_array( $params ) || ! $params ) {
+					return new WP_Error( 'comdeva_bad_gt', 'skicka {nyckel: värde}', array( 'status' => 400 ) );
+				}
+				$data = get_option( 'GTranslate' );
+				$data = is_array( $data ) ? $data : array();
+				if ( method_exists( 'GTranslate', 'load_defaults' ) ) {
+					GTranslate::load_defaults( $data );
+				}
+				foreach ( $params as $key => $value ) {
+					$clean = comdeva_gtranslate_value( $key, $value );
+					if ( is_wp_error( $clean ) ) {
+						$clean->add_data( array( 'status' => 400 ) );
+						return $clean;
+					}
+					$data[ $key ] = $clean;
+				}
+				update_option( 'GTranslate', $data );
+				return comdeva_gtranslate_state();
+			},
+		),
 	) );
 } );
 
